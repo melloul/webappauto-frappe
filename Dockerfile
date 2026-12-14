@@ -29,13 +29,15 @@ RUN bench get-app --branch version-16 --skip-assets https://github.com/frappe/hr
     && bench get-app --branch version-16 --skip-assets https://github.com/frappe/helpdesk \
     && bench get-app --branch version-3 --skip-assets https://github.com/frappe/insights
 
-RUN bench build --app hrms \
+RUN echo '{"socketio_port": 9000}' > sites/common_site_config.json \
+    && bench build --app hrms \
     && bench build --app telephony \
     && bench build --app crm \
     && bench build --app helpdesk \
     && bench build --app insights
 
-RUN rm -rf assets \
+RUN echo '{}' > sites/common_site_config.json \
+    && rm -rf assets \
     && cp -a sites/assets assets \
     && rm -rf sites/assets \
     && find apps -mindepth 1 -maxdepth 2 -name ".git" -exec rm -rf {} + \
