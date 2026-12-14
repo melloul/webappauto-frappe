@@ -1,0 +1,232 @@
+services:
+  db:
+    image: mariadb:11.8
+    restart: unless-stopped
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --skip-character-set-client-handshake
+      - --innodb-snapshot-isolation=OFF
+      - --innodb-buffer-pool-size=384M
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DB_PASSWORD}
+      MARIADB_ROOT_PASSWORD: ${DB_PASSWORD}
+    volumes:
+      - db-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      start_period: 10s
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    mem_limit: 1024m
+    networks:
+      - frappe_network
+
+  redis-cache:
+    image: redis:6.2-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--maxmemory", "192mb", "--maxmemory-policy", "allkeys-lru"]
+    mem_limit: 256m
+    networks:
+      - frappe_network
+
+  redis-queue:
+    image: redis:6.2-alpine
+    restart: unless-stopped
+    volumes:
+      - redis-queue-data:/data
+    mem_limit: 256m
+    networks:
+      - frappe_network
+
+  configurator:
+    image: ${FRAPPE_IMAGE:-ghcr.io/melloul/webappauto-frappe:v16}
+    restart: "no"
+    entrypoint: ["bash", "-c"]
+    command:
+      - |
+        ls -1 apps > sites/apps.txt
+        bench set-config -g db_host "$$DB_HOST"
+        bench set-config -gp db_port "$$DB_PORT"
+        bench set-config -g redis_cache "redis://$$REDIS_CACHE"
+        bench set-config -g redis_queue "redis://$$REDIS_QUEUE"
+        bench set-config -g redis_socketio "redis://$$REDIS_QUEUE"
+        bench set-config -gp socketio_port "$$SOCKETIO_PORT"
+    environment:
+      DB_HOST: db
+      DB_PORT: "3306"
+      REDIS_CACHE: redis-cache:6379
+      REDIS_QUEUE: redis-queue:6379
+      SOCKETIO_PORT: "9000"
+    volumes:
+      - sites:/home/frappe/frappe-bench/sites
+      - logs:/home/frappe/frappe-bench/logs
+    depends_on:
+      db:
+        condition: service_healthy
+      redis-cache:
+        condition: service_started
+      redis-queue:
+        condition: service_started
+    networks:
+      - frappe_network
+
+  create-site:
+    image: ${FRAPPE_IMAGE:-ghcr.io/melloul/webappauto-frappe:v16}
+    restart: "no"
+    entrypoint: ["bash", "-c"]
+    command:
+      - |
+        set -euo pipefail
+        wait-for-it -t 120 db:3306
+        wait-for-it -t 120 redis-cache:6379
+        wait-for-it -t 120 redis-queue:6379
+        if [ -d "sites/$$SITE_NAME" ]; then
+          echo "Site $$SITE_NAME already exists, running migrations if needed..."
+          bench --site "$$SITE_NAME" migrate || true
+        else
+          echo "Creating site $$SITE_NAME with ERPNext, HR, Telephony, CRM, Helpdesk, Insights..."
+          bench new-site "$$SITE_NAME" \
+            --mariadb-user-host-login-scope='%' \
+            --admin-password="$$ADMIN_PASSWORD" \
+            --db-root-username=root \
+            --db-root-password="$$DB_PASSWORD" \
+            --install-app erpnext \
+            --install-app hrms \
+            --install-app telephony \
+            --install-app crm \
+            --install-app helpdesk \
+            --install-app insights \
+            --set-default
+        fi
+        bench --site "$$SITE_NAME" set-config host_name "https://$$SITE_NAME"
+        bench --site "$$SITE_NAME" enable-scheduler
+        echo "Site $$SITE_NAME ready."
+    environment:
+      SITE_NAME: ${SITE_NAME:-hq.webappauto.io}
+      DB_PASSWORD: ${DB_PASSWORD}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+    volumes:
+      - sites:/home/frappe/frappe-bench/sites
+      - logs:/home/frappe/frappe-bench/logs
+    depends_on:
+      configurator:
+        condition: service_completed_successfully
+    networks:
+      - frappe_network
+
+  backend:
+    image: ${FRAPPE_IMAGE:-ghcr.io/melloul/webappauto-frappe:v16}
+    restart: unless-stopped
+    environment:
+      DB_HOST: db
+      DB_PORT: "3306"
+      GUNICORN_WORKERS: "2"
+      GUNICORN_THREADS: "4"
+      GUNICORN_TIMEOUT: "120"
+    volumes:
+      - sites:/home/frappe/frappe-bench/sites
+      - logs:/home/frappe/frappe-bench/logs
+    depends_on:
+      configurator:
+        condition: service_completed_successfully
+    mem_limit: 1280m
+    networks:
+      - frappe_network
+
+  websocket:
+    image: ${FRAPPE_IMAGE:-ghcr.io/melloul/webappauto-frappe:v16}
+    restart: unless-stopped
+    command: ["node", "/home/frappe/frappe-bench/apps/frappe/socketio.js"]
+    environment:
+      FRAPPE_REDIS_CACHE: redis://redis-cache:6379
+      FRAPPE_REDIS_QUEUE: redis://redis-queue:6379
+    volumes:
+      - sites:/home/frappe/frappe-bench/sites
+      - logs:/home/frappe/frappe-bench/logs
+    depends_on:
+      configurator:
+        condition: service_completed_successfully
+    mem_limit: 256m
+    networks:
+      - frappe_network
+
+  worker:
+    image: ${FRAPPE_IMAGE:-ghcr.io/melloul/webappauto-frappe:v16}
+    restart: unless-stopped
+    command: ["bench", "worker", "--queue", "long,default,short"]
+    environment:
+      FRAPPE_REDIS_CACHE: redis://redis-cache:6379
+      FRAPPE_REDIS_QUEUE: redis://redis-queue:6379
+    volumes:
+      - sites:/home/frappe/frappe-bench/sites
+      - logs:/home/frappe/frappe-bench/logs
+    depends_on:
+      configurator:
+        condition: service_completed_successfully
+    mem_limit: 768m
+    networks:
+      - frappe_network
+
+  scheduler:
+    image: ${FRAPPE_IMAGE:-ghcr.io/melloul/webappauto-frappe:v16}
+    restart: unless-stopped
+    command: ["bench", "schedule"]
+    volumes:
+      - sites:/home/frappe/frappe-bench/sites
+      - logs:/home/frappe/frappe-bench/logs
+    depends_on:
+      configurator:
+        condition: service_completed_successfully
+    mem_limit: 256m
+    networks:
+      - frappe_network
+
+  frontend:
+    image: ${FRAPPE_IMAGE:-ghcr.io/melloul/webappauto-frappe:v16}
+    restart: unless-stopped
+    command: ["nginx-entrypoint.sh"]
+    stop_signal: SIGQUIT
+    stop_grace_period: 10s
+    environment:
+      BACKEND: backend:8000
+      SOCKETIO: websocket:9000
+      TRUST_UPSTREAM_FORWARDED_PROTO: "on"
+      UPSTREAM_REAL_IP_ADDRESS: 172.16.0.0/12
+      UPSTREAM_REAL_IP_HEADER: X-Forwarded-For
+      UPSTREAM_REAL_IP_RECURSIVE: "on"
+      PROXY_READ_TIMEOUT: "120"
+      CLIENT_MAX_BODY_SIZE: 50m
+    volumes:
+      - sites:/home/frappe/frappe-bench/sites
+      - logs:/home/frappe/frappe-bench/logs
+    depends_on:
+      - backend
+      - websocket
+    mem_limit: 256m
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=traefik_default"
+      - "traefik.http.routers.webappauto-frappe.rule=Host(`${SITE_NAME:-hq.webappauto.io}`)"
+      - "traefik.http.routers.webappauto-frappe.entrypoints=websecure"
+      - "traefik.http.routers.webappauto-frappe.tls=true"
+      - "traefik.http.routers.webappauto-frappe.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.webappauto-frappe.middlewares=frappe-noindex"
+      - "traefik.http.middlewares.frappe-noindex.headers.customresponseheaders.X-Robots-Tag=noindex, nofollow, noarchive"
+      - "traefik.http.services.webappauto-frappe.loadbalancer.server.port=8080"
+    networks:
+      - frappe_network
+      - traefik_default
+
+volumes:
+  db-data:
+  redis-queue-data:
+  sites:
+  logs:
+
+networks:
+  frappe_network:
+    driver: bridge
+  traefik_default:
+    external: true
