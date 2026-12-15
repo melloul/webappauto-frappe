@@ -82,31 +82,44 @@ services:
         wait-for-it -t 120 db:3306
         wait-for-it -t 120 redis-cache:6379
         wait-for-it -t 120 redis-queue:6379
-        if [ -d "sites/$$SITE_NAME" ]; then
-          echo "Site $$SITE_NAME already exists, running migrations if needed..."
-          bench --site "$$SITE_NAME" migrate || true
-        else
-          echo "Creating site $$SITE_NAME with ERPNext, HR, Telephony, CRM, Helpdesk, Insights..."
-          bench new-site "$$SITE_NAME" \
-            --mariadb-user-host-login-scope='%' \
-            --admin-password="$$ADMIN_PASSWORD" \
-            --db-root-username=root \
-            --db-root-password="$$DB_PASSWORD" \
-            --install-app erpnext \
-            --install-app hrms \
-            --install-app telephony \
-            --install-app crm \
-            --install-app helpdesk \
-            --install-app insights \
-            --set-default
+        provision_site() {
+          local sname="$$1"
+          local spass="$$2"
+          local is_default="$$3"
+          if [ -z "$$sname" ]; then return 0; fi
+          if [ -d "sites/$$sname" ]; then
+            echo "Site $$sname already exists, skipping creation."
+          else
+            echo "Creating site $$sname with ERPNext, HR, Telephony, CRM, Helpdesk, Insights..."
+            local default_flag=""
+            if [ "$$is_default" = "1" ]; then default_flag="--set-default"; fi
+            bench new-site "$$sname" \
+              --mariadb-user-host-login-scope='%' \
+              --admin-password="$$spass" \
+              --db-root-username=root \
+              --db-root-password="$$DB_PASSWORD" \
+              --install-app erpnext \
+              --install-app hrms \
+              --install-app telephony \
+              --install-app crm \
+              --install-app helpdesk \
+              --install-app insights \
+              $$default_flag
+            bench --site "$$sname" set-config host_name "https://$$sname"
+            bench --site "$$sname" enable-scheduler
+            echo "Site $$sname ready."
+          fi
+        }
+        provision_site "$$SITE_NAME" "$$ADMIN_PASSWORD" "1"
+        if [ -n "$${EXTRA_SITE_NAME:-}" ]; then
+          provision_site "$$EXTRA_SITE_NAME" "$${EXTRA_ADMIN_PASSWORD:-$$ADMIN_PASSWORD}" "0"
         fi
-        bench --site "$$SITE_NAME" set-config host_name "https://$$SITE_NAME"
-        bench --site "$$SITE_NAME" enable-scheduler
-        echo "Site $$SITE_NAME ready."
     environment:
       SITE_NAME: ${SITE_NAME:-hq.webappauto.io}
       DB_PASSWORD: ${DB_PASSWORD}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+      EXTRA_SITE_NAME: ${EXTRA_SITE_NAME:-}
+      EXTRA_ADMIN_PASSWORD: ${EXTRA_ADMIN_PASSWORD:-}
     volumes:
       - sites:/home/frappe/frappe-bench/sites
       - logs:/home/frappe/frappe-bench/logs
@@ -208,7 +221,7 @@ services:
     labels:
       - "traefik.enable=true"
       - "traefik.docker.network=traefik_default"
-      - "traefik.http.routers.webappauto-frappe.rule=Host(`${SITE_NAME:-hq.webappauto.io}`)"
+      - "traefik.http.routers.webappauto-frappe.rule=${TRAEFIK_HOST_RULE:-Host(`hq.webappauto.io`)}"
       - "traefik.http.routers.webappauto-frappe.entrypoints=websecure"
       - "traefik.http.routers.webappauto-frappe.tls=true"
       - "traefik.http.routers.webappauto-frappe.tls.certresolver=letsencrypt"
